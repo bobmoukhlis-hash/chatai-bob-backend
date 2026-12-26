@@ -17,15 +17,18 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import os
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from groq import Groq
+from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 
@@ -385,6 +388,39 @@ def supabase_get_credits(
         return 0
 
 
+def supabase_is_new_client(
+    client_id: str
+) -> bool:
+
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        return False
+
+    try:
+
+        response = requests.get(
+            f"{SUPABASE_URL}/rest/v1/bob_credits",
+            headers=SUPABASE_HEADERS,
+            params={
+                "client_id": f"eq.{client_id}",
+                "select": "client_id",
+                "limit": 1
+            },
+            timeout=10
+        )
+
+        # In caso di errore NON creiamo nulla.
+        return (
+            response.status_code == 200
+            and response.json() == []
+        )
+
+    except Exception as e:
+
+        print("Supabase check client error:", e)
+
+        return False
+
+
 def supabase_create_client(
     client_id: str
 ) -> int:
@@ -568,6 +604,23 @@ app.add_middleware(
 
 
 # ============================================================
+# PROTEZIONE ADMIN
+# Senza ADMIN_TOKEN su Render questi indirizzi restano chiusi.
+# ============================================================
+
+def require_admin(x_admin_token: str = Header("")) -> None:
+
+    token = os.getenv("ADMIN_TOKEN", "").strip()
+
+    if not token or x_admin_token != token:
+
+        raise HTTPException(
+            status_code=403,
+            detail="Non autorizzato"
+        )
+
+
+# ============================================================
 # HEALTH
 # ============================================================
 
@@ -597,7 +650,7 @@ def health() -> Dict[str, Any]:
 # REPLICATE TEST
 # ============================================================
 
-@app.get("/replicate-test")
+@app.get("/replicate-test", dependencies=[Depends(require_admin)])
 def replicate_test() -> Dict[str, Any]:
 
     replicate_token = os.getenv(
@@ -960,7 +1013,7 @@ def generate_video(
 # P-VIDEO TEST
 # ============================================================
 
-@app.post("/pvideo-test")
+@app.post("/pvideo-test", dependencies=[Depends(require_admin)])
 def pvideo_test() -> Dict[str, Any]:
 
     replicate_token = os.getenv(
@@ -1122,7 +1175,7 @@ def pvideo_test() -> Dict[str, Any]:
 # LUMA TEST - AGENTS API
 # ============================================================
 
-@app.get("/luma-test")
+@app.get("/luma-test", dependencies=[Depends(require_admin)])
 def luma_test() -> Dict[str, Any]:
 
     luma_key = os.getenv(
@@ -1818,7 +1871,9 @@ def credits(
         client_id
     )
 
-    if current == 0:
+    # Crea 100 crediti solo per un utente davvero nuovo,
+    # non per chi ha finito i crediti.
+    if current == 0 and supabase_is_new_client(client_id):
 
         current = supabase_create_client(
             client_id
@@ -1868,7 +1923,7 @@ def credits_use(
     }
 
 
-@app.post("/credits/add")
+@app.post("/credits/add", dependencies=[Depends(require_admin)])
 def credits_add(
     req: CreditsChangeReq
 ) -> Dict[str, Any]:
@@ -2861,6 +2916,163 @@ async def edit_image(
             status_code=500,
             detail="Modifica immagine non riuscita."
         )
+
+
+# ============================================================
+# ANALISI FOTO CON GEMINI
+# ============================================================
+
+GEMINI_API_KEY = os.getenv(
+    "GEMINI_API_KEY",
+    ""
+).strip()
+
+GEMINI_VISION_MODEL = os.getenv(
+    "GEMINI_VISION_MODEL",
+    "gemini-3.5-flash-lite"
+).strip()
+
+ANALYZE_COST = int(
+    (os.getenv("ANALYZE_COST", "5") or "5").strip()
+)
+
+
+def gemini_read_image(image_bytes: bytes, question: str) -> str:
+
+    # Riduce la foto: piu' veloce e meno consumo.
+    img = ImageOps.exif_transpose(
+        Image.open(io.BytesIO(image_bytes))
+    ).convert("RGB")
+
+    img.thumbnail((1600, 1600))
+
+    buffer = io.BytesIO()
+    img.save(buffer, format="JPEG", quality=85)
+
+    response = requests.post(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        headers={
+            "x-goog-api-key": GEMINI_API_KEY,
+            "Content-Type": "application/json",
+            "Api-Revision": "2026-05-20"
+        },
+        json={
+            "model": GEMINI_VISION_MODEL,
+            "system_instruction": (
+                VISION_PROMPT
+                + "\nRispondi nella lingua dell'utente."
+            ),
+            "input": [
+                {"type": "text", "text": question},
+                {
+                    "type": "image",
+                    "data": base64.b64encode(
+                        buffer.getvalue()
+                    ).decode("ascii"),
+                    "mime_type": "image/jpeg"
+                }
+            ],
+            "store": False
+        },
+        timeout=60
+    )
+
+    if response.status_code != 200:
+
+        raise RuntimeError(
+            f"Gemini HTTP {response.status_code}: "
+            f"{response.text[:500]}"
+        )
+
+    reply = "".join(
+        part.get("text", "")
+        for step in response.json().get("steps", [])
+        if step.get("type") == "model_output"
+        for part in step.get("content", [])
+        if part.get("type") == "text"
+    ).strip()
+
+    if not reply:
+        raise RuntimeError("Gemini: risposta vuota")
+
+    return reply
+
+
+@app.post("/analyze_photo")
+def analyze_photo(
+    file: UploadFile = File(...),
+    question: str = Form(""),
+    client_id: str = Form("client_anon")
+) -> Dict[str, Any]:
+
+    client_id = (client_id or "").strip() or "client_anon"
+
+    question = (
+        (question or "").strip()
+        or "Descrivi questa foto."
+    )[:1000]
+
+    if not GEMINI_API_KEY:
+
+        raise HTTPException(
+            status_code=500,
+            detail="Analisi foto non configurata."
+        )
+
+    image_bytes = file.file.read()
+
+    if not image_bytes:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Il file della foto e' vuoto."
+        )
+
+    if len(image_bytes) > 12 * 1024 * 1024:
+
+        raise HTTPException(
+            status_code=413,
+            detail="La foto e' troppo grande. Massimo 12 MB."
+        )
+
+    success, balance = supabase_use_credits(
+        client_id,
+        ANALYZE_COST
+    )
+
+    if not success:
+
+        raise HTTPException(
+            status_code=402,
+            detail="Crediti insufficienti"
+        )
+
+    try:
+
+        reply = gemini_read_image(image_bytes, question)
+
+    except Exception as e:
+
+        print(
+            "ERRORE ANALISI FOTO:",
+            type(e).__name__,
+            e
+        )
+
+        supabase_add_credits(client_id, ANALYZE_COST)
+
+        raise HTTPException(
+            status_code=500,
+            detail="Analisi foto non riuscita. Riprova tra poco."
+        )
+
+    save_msg(client_id, "user", f"[FOTO] {question}")
+    save_msg(client_id, "assistant", reply)
+
+    return {
+        "text": reply,
+        "credits": balance
+    }
 
 
 # ============================================================
