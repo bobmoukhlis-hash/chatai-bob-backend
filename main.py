@@ -2636,6 +2636,40 @@ HF_EDIT_IMAGE_MODEL = os.getenv(
 # CREA IMMAGINE DA TESTO
 # ============================================================
 
+# Cloudflare Workers AI (quota gratuita giornaliera).
+# Se le due variabili mancano, resta attivo Hugging Face.
+CF_ACCOUNT_ID = (os.getenv("CF_ACCOUNT_ID", "") or "").strip()
+CF_API_TOKEN = (os.getenv("CF_API_TOKEN", "") or "").strip()
+CF_IMAGE_MODEL = (
+    os.getenv("CF_IMAGE_MODEL", "") or "@cf/black-forest-labs/flux-1-schnell"
+).strip()
+
+
+def cf_generate_image(prompt: str) -> bytes:
+
+    response = requests.post(
+        "https://api.cloudflare.com/client/v4/accounts/"
+        f"{CF_ACCOUNT_ID}/ai/run/{CF_IMAGE_MODEL}",
+        headers={"Authorization": f"Bearer {CF_API_TOKEN}"},
+        json={"prompt": prompt, "steps": 4},
+        timeout=90
+    )
+
+    if response.status_code != 200:
+
+        raise RuntimeError(
+            f"Cloudflare HTTP {response.status_code}: {response.text[:300]}"
+        )
+
+    encoded = (response.json().get("result") or {}).get("image")
+
+    if not encoded:
+
+        raise RuntimeError("Cloudflare: nessuna immagine nella risposta")
+
+    return base64.b64decode(encoded)
+
+
 @app.post("/generate_image")
 async def generate_image(
     prompt: str = Form(...),
@@ -2680,41 +2714,41 @@ async def generate_image(
 
     try:
 
+        use_cloudflare = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
+
         print(
             f"IMAGE | CLIENT={client_id}"
         )
 
         print(
-            f"IMAGE | MODEL={HF_IMAGE_MODEL}"
+            "IMAGE | MODEL="
+            f"{CF_IMAGE_MODEL if use_cloudflare else HF_IMAGE_MODEL}"
         )
 
         print(
             f"IMAGE | PROMPT={prompt[:300]}"
         )
 
-        client = InferenceClient(
-            api_key=HF_API_KEY
-        )
+        if use_cloudflare:
 
-        image = client.text_to_image(
-            prompt=prompt,
-            model=HF_IMAGE_MODEL
-        )
+            image_bytes = cf_generate_image(prompt)
+            media_type = "image/jpeg"
 
-        # ----------------------------------------------------
-        # PNG
-        # ----------------------------------------------------
+        else:
 
-        import io
+            client = InferenceClient(
+                api_key=HF_API_KEY
+            )
 
-        buffer = io.BytesIO()
+            image = client.text_to_image(
+                prompt=prompt,
+                model=HF_IMAGE_MODEL
+            )
 
-        image.save(
-            buffer,
-            format="PNG"
-        )
-
-        image_bytes = buffer.getvalue()
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            image_bytes = buffer.getvalue()
+            media_type = "image/png"
 
         print(
             f"IMAGE | OK | BYTES={len(image_bytes)}"
@@ -2722,7 +2756,7 @@ async def generate_image(
 
         return Response(
             content=image_bytes,
-            media_type="image/png",
+            media_type=media_type,
             headers={
                 "X-Bob-Credits": str(balance)
             }
