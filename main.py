@@ -1407,7 +1407,14 @@ def chat(
 
             temperature=0.7,
 
-            max_tokens=MAX_REPLY_TOKENS
+            max_tokens=MAX_REPLY_TOKENS,
+
+            # gpt-oss "ragiona" usando gli stessi token della risposta:
+            # poco ragionamento, cosi' la risposta non resta vuota.
+            extra_body=(
+                {"reasoning_effort": "low"}
+                if "gpt-oss" in MODEL else None
+            )
 
         )
 
@@ -2568,4 +2575,4 @@ def startup_event():
 
     print(
         "=========================================="
-    )
+    )
